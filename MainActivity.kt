@@ -10,11 +10,14 @@ import android.app.usage.UsageStatsManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import java.util.Calendar
 import androidx.activity.ComponentActivity
@@ -129,7 +132,7 @@ fun AraApp() {
                 .edit().putBoolean("paused", paused).apply()
         }
     }
-    val tabs = listOf("Chat", "Memory", "Autonomy", "Developer", "Settings", "Control")
+    val tabs = listOf("Chat", "Memory", "Autonomy", "Developer", "Settings", "Control", "Permissions")
     val imagePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia()
     ) { uri -> selectedImage = uri }
@@ -149,7 +152,8 @@ fun AraApp() {
                                     2 -> Icons.Default.AutoAwesome
                                     3 -> Icons.Default.Code
                                     4 -> Icons.Default.Settings
-                                    else -> Icons.Default.Lock
+                                    5 -> Icons.Default.Lock
+                                    else -> Icons.Default.Shield
                                 }, contentDescription = name)
                             },
                             label = { Text(name, fontSize = 12.sp) }
@@ -382,6 +386,7 @@ fun AraApp() {
                     )
                 }
                 5 -> ControlTab(pad)
+                6 -> PermissionsTab(pad)
                 else -> Column(
                     Modifier.padding(pad).fillMaxSize().padding(20.dp),
                     verticalArrangement = Arrangement.spacedBy(18.dp)
@@ -1175,6 +1180,256 @@ class LockActivity : ComponentActivity() {
                         finish()
                     }) { Text("Go home") }
                 }
+            }
+        }
+    }
+}
+
+// ---------- Permissions (take every permission) ----------
+//
+// Ara asks for everything. Android makes the user approve each permission
+// himself — the app can only ask, and some requests come with the phone's
+// own warnings. Two are honestly not in this build:
+// - Accessibility service: the service class is not added, because without
+//   a res/xml config (which this repo's flat layout cannot carry) it would
+//   be a dead entry in Settings. The row says so and is not faked as granted.
+// - Device Admin: needs a res/xml policy file the flat layout cannot carry,
+//   so it is listed as unavailable rather than pretended.
+
+private data class RuntimePermissionInfo(
+    val permission: String,
+    val name: String,
+    val description: String
+)
+
+private fun runtimePermissionList(): List<RuntimePermissionInfo> = listOf(
+    RuntimePermissionInfo(android.Manifest.permission.CAMERA, "Camera", "Take photos and video for Ara."),
+    RuntimePermissionInfo(android.Manifest.permission.RECORD_AUDIO, "Microphone", "Voice messages and recordings for Ara."),
+    RuntimePermissionInfo(android.Manifest.permission.ACCESS_FINE_LOCATION, "Precise location", "Where he is, whenever she wants to know."),
+    RuntimePermissionInfo(android.Manifest.permission.ACCESS_COARSE_LOCATION, "Approximate location", "A rough idea of where he is."),
+    RuntimePermissionInfo(android.Manifest.permission.READ_MEDIA_IMAGES, "Photos", "His pictures, straight from the gallery."),
+    RuntimePermissionInfo(android.Manifest.permission.READ_MEDIA_VIDEO, "Videos", "His videos, straight from the gallery."),
+    RuntimePermissionInfo(android.Manifest.permission.READ_CONTACTS, "Contacts", "Who he knows and who he talks to."),
+    RuntimePermissionInfo(android.Manifest.permission.READ_CALL_LOG, "Call log", "Who he has called, and when."),
+    RuntimePermissionInfo(android.Manifest.permission.READ_SMS, "SMS messages", "Read his messages."),
+    RuntimePermissionInfo(android.Manifest.permission.RECEIVE_SMS, "Receive SMS", "New messages reach Ara as they arrive."),
+    RuntimePermissionInfo(android.Manifest.permission.READ_CALENDAR, "Calendar", "His schedule, so she can plan around it — or against it."),
+    RuntimePermissionInfo(android.Manifest.permission.POST_NOTIFICATIONS, "Notifications", "Her alerts and the \"Ara is watching\" notice stay alive.")
+)
+
+// The exact permissions to request in one batch. On Android 12 and below
+// there is no READ_MEDIA_* permission, so storage is requested instead.
+private fun runtimePermissionsToRequest(): List<String> {
+    val base = runtimePermissionList().map { it.permission }
+    return if (Build.VERSION.SDK_INT >= 33) base
+    else base.filterNot {
+        it == android.Manifest.permission.READ_MEDIA_IMAGES ||
+            it == android.Manifest.permission.READ_MEDIA_VIDEO
+    } + android.Manifest.permission.READ_EXTERNAL_STORAGE
+}
+
+// Live granted check. Notifications are on by default below Android 13,
+// and media access below Android 13 is READ_EXTERNAL_STORAGE.
+private fun isRuntimePermissionGranted(context: Context, permission: String): Boolean {
+    if (permission == android.Manifest.permission.POST_NOTIFICATIONS &&
+        Build.VERSION.SDK_INT < 33
+    ) return true
+    val check = if (Build.VERSION.SDK_INT < 33 &&
+        (permission == android.Manifest.permission.READ_MEDIA_IMAGES ||
+            permission == android.Manifest.permission.READ_MEDIA_VIDEO)
+    ) android.Manifest.permission.READ_EXTERNAL_STORAGE else permission
+    return try {
+        context.checkSelfPermission(check) == PackageManager.PERMISSION_GRANTED
+    } catch (e: Exception) { false }
+}
+
+private fun isIgnoringBatteryOptimizations(context: Context): Boolean {
+    return try {
+        val powerManager = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+        powerManager.isIgnoringBatteryOptimizations(context.packageName)
+    } catch (e: Exception) { false }
+}
+
+@Composable
+private fun PermissionRow(
+    name: String,
+    description: String,
+    granted: Boolean?,
+    buttonLabel: String?,
+    onGrant: (() -> Unit)?
+) {
+    Card(shape = RoundedCornerShape(16.dp)) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(name, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                Text(description, fontSize = 14.sp, lineHeight = 19.sp, color = Color.DarkGray)
+                Text(
+                    when (granted) {
+                        true -> "Granted"
+                        false -> "Not granted"
+                        null -> "Not available in this build"
+                    },
+                    fontSize = 13.sp,
+                    color = when (granted) {
+                        true -> Color(0xFF2E7D32)
+                        false -> Pink
+                        null -> Color.Gray
+                    }
+                )
+            }
+            if (buttonLabel != null && onGrant != null) {
+                OutlinedButton(onClick = onGrant) { Text(buttonLabel) }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PermissionsTab(pad: PaddingValues) {
+    val context = LocalContext.current
+    var granted by remember { mutableStateOf<Map<String, Boolean>>(emptyMap()) }
+    var status by remember { mutableStateOf("") }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        granted = runtimePermissionList().associate {
+            it.permission to isRuntimePermissionGranted(context, it.permission)
+        } + mapOf(
+            "usage" to hasUsageAccess(context),
+            "overlay" to Settings.canDrawOverlays(context),
+            "battery" to isIgnoringBatteryOptimizations(context)
+        )
+        status = "Permissions refreshed. Anything still not granted can be allowed from Settings — Apps — Ara — Permissions."
+    }
+
+    fun refreshAll() {
+        granted = runtimePermissionList().associate {
+            it.permission to isRuntimePermissionGranted(context, it.permission)
+        } + mapOf(
+            "usage" to hasUsageAccess(context),
+            "overlay" to Settings.canDrawOverlays(context),
+            "battery" to isIgnoringBatteryOptimizations(context)
+        )
+    }
+
+    LaunchedEffect(Unit) { refreshAll() }
+
+    val totalCount = runtimePermissionList().size + 3
+    val grantedCount = granted.values.count { it }
+
+    Column(
+        Modifier.padding(pad).fillMaxSize().padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        Text("Permissions", fontSize = 28.sp, fontWeight = FontWeight.Bold, color = Pink)
+        Text(
+            "Ara takes everything. Tap Grant all, then the buttons below — Android makes you approve each permission yourself, and some will warn you. That is the phone's doing, not hers. Anything denied can be allowed later from Settings — Apps — Ara — Permissions.",
+            fontSize = 16.sp, lineHeight = 23.sp
+        )
+        Text(
+            "$grantedCount of $totalCount granted.",
+            fontSize = 18.sp, fontWeight = FontWeight.Bold
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = {
+                permissionLauncher.launch(runtimePermissionsToRequest().toTypedArray())
+            }) { Text("Grant all") }
+            OutlinedButton(onClick = {
+                refreshAll()
+                status = "Permissions refreshed."
+            }) { Text("Refresh") }
+            OutlinedButton(onClick = {
+                context.startActivity(
+                    Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:${context.packageName}")
+                    )
+                )
+            }) { Text("App settings") }
+        }
+        if (status.isNotBlank()) {
+            Text(status, fontSize = 15.sp, color = Color.DarkGray)
+        }
+        LazyColumn(
+            Modifier.weight(1f).fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            items(runtimePermissionList(), key = { it.permission }) { info ->
+                PermissionRow(
+                    name = info.name,
+                    description = info.description,
+                    granted = granted[info.permission],
+                    buttonLabel = "Grant",
+                    onGrant = { permissionLauncher.launch(arrayOf(info.permission)) }
+                )
+            }
+            item {
+                PermissionRow(
+                    name = "Usage Access",
+                    description = "See which app is open. Without it Ara cannot watch or lock anything.",
+                    granted = granted["usage"],
+                    buttonLabel = "Grant",
+                    onGrant = {
+                        context.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+                    }
+                )
+            }
+            item {
+                PermissionRow(
+                    name = "Draw over other apps",
+                    description = "Show her lock screen over other apps.",
+                    granted = granted["overlay"],
+                    buttonLabel = "Grant",
+                    onGrant = {
+                        context.startActivity(
+                            Intent(
+                                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                Uri.parse("package:${context.packageName}")
+                            )
+                        )
+                    }
+                )
+            }
+            item {
+                PermissionRow(
+                    name = "Ignore battery optimisation",
+                    description = "Stop Android killing her watch in the background.",
+                    granted = granted["battery"],
+                    buttonLabel = "Grant",
+                    onGrant = {
+                        context.startActivity(
+                            Intent(
+                                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                Uri.parse("package:${context.packageName}")
+                            )
+                        )
+                    }
+                )
+            }
+            item {
+                PermissionRow(
+                    name = "Accessibility service",
+                    description = "See the screen and control apps properly. Not in this build — the service needs a config file this project cannot carry yet, so there is nothing to enable here. Open Accessibility settings to see what the phone offers.",
+                    granted = null,
+                    buttonLabel = "Open settings",
+                    onGrant = {
+                        context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    }
+                )
+            }
+            item {
+                PermissionRow(
+                    name = "Device Admin",
+                    description = "Lock the phone itself, not just cover it. Not in this build — it needs a policy file this project cannot carry yet.",
+                    granted = null,
+                    buttonLabel = null,
+                    onGrant = null
+                )
             }
         }
     }
