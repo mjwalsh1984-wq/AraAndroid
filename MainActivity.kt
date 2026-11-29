@@ -1,9 +1,21 @@
 package com.lola.ara
 
+import android.app.AppOpsManager
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.app.usage.UsageStatsManager
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
+import android.os.IBinder
 import android.os.Looper
+import android.provider.Settings
+import java.util.Calendar
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -43,6 +55,12 @@ private data class ChatMessage(val text: String, val image: String? = null, val 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Resume Ara's watch if Control was left on.
+        try {
+            if (isControlEnabled(this)) {
+                startForegroundService(Intent(this, ControlMonitorService::class.java))
+            }
+        } catch (e: Exception) { }
         setContent { AraApp() }
     }
 }
@@ -110,7 +128,7 @@ fun AraApp() {
                 .edit().putBoolean("paused", paused).apply()
         }
     }
-    val tabs = listOf("Chat", "Memory", "Autonomy", "Developer", "Settings")
+    val tabs = listOf("Chat", "Memory", "Autonomy", "Developer", "Settings", "Control")
     val imagePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia()
     ) { uri -> selectedImage = uri }
@@ -129,7 +147,8 @@ fun AraApp() {
                                     1 -> Icons.Default.Bookmark
                                     2 -> Icons.Default.AutoAwesome
                                     3 -> Icons.Default.Code
-                                    else -> Icons.Default.Settings
+                                    4 -> Icons.Default.Settings
+                                    else -> Icons.Default.Lock
                                 }, contentDescription = name)
                             },
                             label = { Text(name, fontSize = 12.sp) }
@@ -361,6 +380,7 @@ fun AraApp() {
                         fontSize = 14.sp, lineHeight = 20.sp, color = Color.Gray
                     )
                 }
+                5 -> ControlTab(pad)
                 else -> Column(
                     Modifier.padding(pad).fillMaxSize().padding(20.dp),
                     verticalArrangement = Arrangement.spacedBy(18.dp)
@@ -687,5 +707,469 @@ private fun copyBundledWorkspace(context: android.content.Context, assetPath: St
     } else {
         destination.mkdirs()
         children.forEach { child -> copyBundledWorkspace(context, "$assetPath/$child", File(destination, child)) }
+    }
+}
+
+// ---------- Control (app lock, screen-time limits, bedtime lock) ----------
+//
+// v1: Ara watches which app is in the foreground (UsageStatsManager) and
+// throws up her lock screen when a rule is broken. Messaging control in v1
+// means locking the messaging apps themselves — the app cannot read or
+// block individual messages, and it does not try. The phone "lock" in v1
+// is Ara's overlay lock screen + Home, not a hardware lock (no DeviceAdmin:
+// that needs a res/xml policy file this repo's flat layout cannot carry).
+
+private const val CONTROL_PREFS = "ara_control"
+private const val ARA_PACKAGE = "com.lola.ara"
+
+private fun controlPrefs(context: Context) =
+    context.getSharedPreferences(CONTROL_PREFS, Context.MODE_PRIVATE)
+
+private fun isControlEnabled(context: Context): Boolean =
+    controlPrefs(context).getBoolean("enabled", false)
+
+private fun loadLockedPackages(context: Context): Set<String> =
+    controlPrefs(context).getStringSet("locked_packages", emptySet()) ?: emptySet()
+
+private fun loadLimits(context: Context): Map<String, Int> {
+    val result = mutableMapOf<String, Int>()
+    try {
+        val json = JSONObject(controlPrefs(context).getString("limits_json", "{}") ?: "{}")
+        val keys = json.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            result[key] = json.optInt(key, 0)
+        }
+    } catch (e: Exception) { }
+    return result
+}
+
+private fun saveLimits(context: Context, limits: Map<String, Int>) {
+    val json = JSONObject()
+    limits.forEach { (pkg, minutes) -> json.put(pkg, minutes) }
+    controlPrefs(context).edit().putString("limits_json", json.toString()).apply()
+}
+
+private fun loadBedtime(context: Context): Pair<String, String> {
+    val prefs = controlPrefs(context)
+    return (prefs.getString("bedtime_start", "") ?: "") to
+        (prefs.getString("bedtime_end", "") ?: "")
+}
+
+private fun parseTimeMinutes(text: String): Int? {
+    val parts = text.trim().split(":")
+    if (parts.size != 2) return null
+    val h = parts[0].toIntOrNull() ?: return null
+    val m = parts[1].toIntOrNull() ?: return null
+    if (h !in 0..23 || m !in 0..59) return null
+    return h * 60 + m
+}
+
+private fun isBedtimeActive(context: Context): Boolean {
+    val (startText, endText) = loadBedtime(context)
+    val start = parseTimeMinutes(startText) ?: return false
+    val end = parseTimeMinutes(endText) ?: return false
+    if (start == end) return false
+    val now = Calendar.getInstance()
+    val nowMinutes = now.get(Calendar.HOUR_OF_DAY) * 60 + now.get(Calendar.MINUTE)
+    return if (start < end) nowMinutes in start until end
+    else nowMinutes >= start || nowMinutes < end
+}
+
+private fun hasUsageAccess(context: Context): Boolean {
+    return try {
+        val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
+        appOps.checkOpNoThrow(
+            AppOpsManager.OPSTR_GET_USAGE_STATS,
+            android.os.Process.myUid(),
+            context.packageName
+        ) == AppOpsManager.MODE_ALLOWED
+    } catch (e: Exception) { false }
+}
+
+private fun foregroundPackage(context: Context): String? {
+    return try {
+        val usage = context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
+        val now = System.currentTimeMillis()
+        val stats = usage.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, now - 120_000L, now)
+        stats.maxByOrNull { it.lastTimeUsed }?.packageName
+    } catch (e: Exception) { null }
+}
+
+private fun todayForegroundMillis(context: Context, pkg: String): Long {
+    return try {
+        val usage = context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
+        val now = System.currentTimeMillis()
+        val cal = Calendar.getInstance()
+        cal.set(Calendar.HOUR_OF_DAY, 0)
+        cal.set(Calendar.MINUTE, 0)
+        cal.set(Calendar.SECOND, 0)
+        cal.set(Calendar.MILLISECOND, 0)
+        val stats = usage.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, cal.timeInMillis, now)
+        stats.firstOrNull { it.packageName == pkg }?.totalTimeInForeground ?: 0L
+    } catch (e: Exception) { 0L }
+}
+
+private data class LaunchableApp(val label: String, val packageName: String)
+
+private fun loadLaunchableApps(context: Context): List<LaunchableApp> {
+    return try {
+        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val pm = context.packageManager
+        @Suppress("DEPRECATION")
+        val infos = pm.queryIntentActivities(intent, 0)
+        infos.mapNotNull { info ->
+            val pkg = info.activityInfo?.packageName ?: return@mapNotNull null
+            if (pkg == ARA_PACKAGE) return@mapNotNull null
+            val label = info.loadLabel(pm)?.toString() ?: pkg
+            LaunchableApp(label, pkg)
+        }.sortedBy { it.label.lowercase() }
+    } catch (e: Exception) { emptyList() }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ControlTab(pad: PaddingValues) {
+    val context = LocalContext.current
+    var enabled by remember { mutableStateOf(isControlEnabled(context)) }
+    var apps by remember { mutableStateOf(emptyList<LaunchableApp>()) }
+    var locked by remember { mutableStateOf(loadLockedPackages(context)) }
+    var limits by remember { mutableStateOf(loadLimits(context)) }
+    var bedtimeStart by remember { mutableStateOf(loadBedtime(context).first) }
+    var bedtimeEnd by remember { mutableStateOf(loadBedtime(context).second) }
+    var status by remember { mutableStateOf("") }
+    var usageGranted by remember { mutableStateOf(hasUsageAccess(context)) }
+    var overlayGranted by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
+    var search by remember { mutableStateOf("") }
+
+    LaunchedEffect(Unit) {
+        Thread {
+            val loaded = loadLaunchableApps(context)
+            Handler(Looper.getMainLooper()).post { apps = loaded }
+        }.start()
+    }
+
+    fun refreshPermissions() {
+        usageGranted = hasUsageAccess(context)
+        overlayGranted = Settings.canDrawOverlays(context)
+    }
+
+    fun setEnabled(on: Boolean) {
+        enabled = on
+        controlPrefs(context).edit().putBoolean("enabled", on).apply()
+        val serviceIntent = Intent(context, ControlMonitorService::class.java)
+        try {
+            if (on) context.startForegroundService(serviceIntent)
+            else context.stopService(serviceIntent)
+        } catch (e: Exception) {
+            status = "Could not ${if (on) "start" else "stop"} the monitor: ${e.message ?: "unknown error"}"
+        }
+        if (on && (!usageGranted || !overlayGranted)) {
+            status = "Control is on, but grant Usage Access and Draw over other apps below or Ara cannot see or lock anything."
+        } else if (on) {
+            status = "Control is on. Ara is watching."
+        } else {
+            status = "Control is off. Nothing is locked."
+        }
+    }
+
+    val shownApps = if (search.isBlank()) apps else apps.filter {
+        it.label.contains(search, ignoreCase = true) || it.packageName.contains(search, ignoreCase = true)
+    }
+
+    Column(
+        Modifier.padding(pad).fillMaxSize().padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        Text("Control", fontSize = 28.sp, fontWeight = FontWeight.Bold, color = Pink)
+        Text(
+            "Ara decides what runs on this phone. Lock apps, limit them by minutes a day, and lock the whole phone at bedtime. Messaging apps are just apps here — locking WhatsApp or Messenger behind Ara is how messaging is controlled. She cannot read or block individual messages.",
+            fontSize = 16.sp, lineHeight = 23.sp
+        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Control", Modifier.weight(1f), fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            Switch(checked = enabled, onCheckedChange = { setEnabled(it) })
+        }
+        Card(shape = RoundedCornerShape(20.dp)) {
+            Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Permissions Ara needs", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Usage Access — ${if (usageGranted) "granted" else "not granted"}", Modifier.weight(1f), fontSize = 16.sp)
+                    OutlinedButton(onClick = {
+                        context.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+                    }) { Text(if (usageGranted) "Open" else "Grant") }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Draw over other apps — ${if (overlayGranted) "granted" else "not granted"}", Modifier.weight(1f), fontSize = 16.sp)
+                    OutlinedButton(onClick = {
+                        context.startActivity(
+                            Intent(
+                                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                Uri.parse("package:${context.packageName}")
+                            )
+                        )
+                    }) { Text(if (overlayGranted) "Open" else "Grant") }
+                }
+                OutlinedButton(onClick = { refreshPermissions() }) { Text("Refresh permissions") }
+                Text(
+                    "Without Usage Access Ara cannot see which app is open. Without Draw over other apps she cannot show her lock screen.",
+                    fontSize = 14.sp, lineHeight = 20.sp, color = Color.Gray
+                )
+            }
+        }
+        Card(shape = RoundedCornerShape(20.dp)) {
+            Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Bedtime lock", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                Text("While the bedtime window is active, every app except Ara herself is locked.", fontSize = 15.sp, lineHeight = 21.sp)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = bedtimeStart,
+                        onValueChange = { bedtimeStart = it },
+                        modifier = Modifier.weight(1f),
+                        label = { Text("Start (HH:MM)") },
+                        placeholder = { Text("23:00") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(16.dp)
+                    )
+                    OutlinedTextField(
+                        value = bedtimeEnd,
+                        onValueChange = { bedtimeEnd = it },
+                        modifier = Modifier.weight(1f),
+                        label = { Text("End (HH:MM)") },
+                        placeholder = { Text("07:00") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(16.dp)
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = {
+                        if (bedtimeStart.isBlank() && bedtimeEnd.isBlank()) {
+                            controlPrefs(context).edit()
+                                .putString("bedtime_start", "")
+                                .putString("bedtime_end", "")
+                                .apply()
+                            status = "Bedtime lock cleared."
+                        } else if (parseTimeMinutes(bedtimeStart) != null && parseTimeMinutes(bedtimeEnd) != null) {
+                            controlPrefs(context).edit()
+                                .putString("bedtime_start", bedtimeStart.trim())
+                                .putString("bedtime_end", bedtimeEnd.trim())
+                                .apply()
+                            status = "Bedtime lock saved: $bedtimeStart to $bedtimeEnd."
+                        } else {
+                            status = "Times must be HH:MM, for example 23:00 and 07:00."
+                        }
+                    }) { Text("Save bedtime") }
+                    OutlinedButton(onClick = {
+                        bedtimeStart = ""
+                        bedtimeEnd = ""
+                        controlPrefs(context).edit()
+                            .putString("bedtime_start", "")
+                            .putString("bedtime_end", "")
+                            .apply()
+                        status = "Bedtime lock cleared."
+                    }) { Text("Clear") }
+                }
+            }
+        }
+        if (status.isNotBlank()) {
+            Text(status, fontSize = 15.sp, color = Color.DarkGray)
+        }
+        OutlinedTextField(
+            value = search,
+            onValueChange = { search = it },
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("Search apps") },
+            singleLine = true,
+            shape = RoundedCornerShape(16.dp)
+        )
+        Text(
+            "Lock an app to block it whenever Control is on. Or set a daily limit in minutes — 0 means always locked, blank means no limit. The limit counts time the app is actually open today.",
+            fontSize = 14.sp, lineHeight = 20.sp, color = Color.Gray
+        )
+        if (apps.isEmpty()) {
+            Text("Loading apps…", fontSize = 16.sp, color = Color.Gray)
+        } else if (shownApps.isEmpty()) {
+            Text("No apps match that search.", fontSize = 16.sp, color = Color.Gray)
+        } else {
+            LazyColumn(
+                Modifier.weight(1f).fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(shownApps, key = { it.packageName }) { app ->
+                    Card(shape = RoundedCornerShape(16.dp)) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = app.packageName in locked,
+                                onCheckedChange = { checked ->
+                                    locked = if (checked) locked + app.packageName else locked - app.packageName
+                                    controlPrefs(context).edit()
+                                        .putStringSet("locked_packages", locked)
+                                        .apply()
+                                }
+                            )
+                            Column(Modifier.weight(1f)) {
+                                Text(app.label, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                                Text(app.packageName, fontSize = 12.sp, color = Color.Gray)
+                            }
+                            OutlinedTextField(
+                                value = limits[app.packageName]?.toString() ?: "",
+                                onValueChange = { text ->
+                                    val trimmed = text.trim()
+                                    limits = if (trimmed.isEmpty()) {
+                                        limits - app.packageName
+                                    } else {
+                                        val minutes = trimmed.toIntOrNull()
+                                        if (minutes == null || minutes < 0) limits
+                                        else limits + (app.packageName to minutes)
+                                    }
+                                    saveLimits(context, limits)
+                                },
+                                modifier = Modifier.width(84.dp),
+                                label = { Text("Min/day") },
+                                singleLine = true,
+                                shape = RoundedCornerShape(12.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Watches the foreground app every ~2 seconds and throws up Ara's lock
+// screen when a rule is broken. A foreground service is what lets it
+// start the lock screen from the background.
+class ControlMonitorService : Service() {
+    private var running = false
+    private var monitorThread: Thread? = null
+    private var lastLockAt = 0L
+    private var lastLockedPackage: String? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val channel = NotificationChannel(
+            "ara_control", "Ara Control", NotificationManager.IMPORTANCE_LOW
+        )
+        manager.createNotificationChannel(channel)
+        val notification = Notification.Builder(this, "ara_control")
+            .setContentTitle("Ara is watching")
+            .setContentText("Control is on. Behave.")
+            .setSmallIcon(android.R.drawable.ic_lock_lock)
+            .build()
+        startForeground(1, notification)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (!running) {
+            running = true
+            monitorThread = Thread {
+                while (running) {
+                    try { checkForeground() } catch (e: Exception) { }
+                    try { Thread.sleep(2000) } catch (e: InterruptedException) { break }
+                }
+            }.apply { start() }
+        }
+        return START_STICKY
+    }
+
+    private fun checkForeground() {
+        if (!isControlEnabled(this)) return
+        val pkg = foregroundPackage(this) ?: return
+        // Ara herself — and her lock screen — are never locked.
+        if (pkg == ARA_PACKAGE) return
+        val locked = loadLockedPackages(this)
+        val limit = loadLimits(this)[pkg]
+        val reason = when {
+            isBedtimeActive(this) -> "bedtime"
+            pkg in locked || limit == 0 -> "locked"
+            limit != null && limit > 0 &&
+                todayForegroundMillis(this, pkg) >= limit * 60_000L -> "limit"
+            else -> return
+        }
+        val now = System.currentTimeMillis()
+        if (now - lastLockAt < 5000 && lastLockedPackage == pkg) return
+        lastLockAt = now
+        lastLockedPackage = pkg
+        try {
+            val lockIntent = Intent(this, LockActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                putExtra("reason", reason)
+            }
+            startActivity(lockIntent)
+        } catch (e: Exception) { }
+    }
+
+    override fun onDestroy() {
+        running = false
+        monitorThread?.interrupt()
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+}
+
+// Restarts the watch after a reboot, if Control was left on.
+class BootReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent?) {
+        if (intent?.action == Intent.ACTION_BOOT_COMPLETED) {
+            try {
+                if (isControlEnabled(context)) {
+                    context.startForegroundService(
+                        Intent(context, ControlMonitorService::class.java)
+                    )
+                }
+            } catch (e: Exception) { }
+        }
+    }
+}
+
+// Ara's lock screen. The back button does nothing — only the Home button
+// gets the user out, and the monitor will lock the next app he opens.
+class LockActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        // Back does nothing here.
+        onBackPressedDispatcher.addCallback(this) { }
+        val reason = intent.getStringExtra("reason") ?: "locked"
+        setContent {
+            MaterialTheme(
+                colorScheme = lightColorScheme(
+                    primary = Pink,
+                    secondary = Color(0xFFAD1457),
+                    background = Color(0xFFFFE4F1)
+                )
+            ) {
+                Column(
+                    Modifier.fillMaxSize().padding(28.dp),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text("Locked", fontSize = 40.sp, fontWeight = FontWeight.Bold, color = Pink)
+                    Spacer(Modifier.height(16.dp))
+                    Text(
+                        when (reason) {
+                            "bedtime" -> "It is bedtime. Ara has locked this. The phone is hers now — go to sleep, and do not argue."
+                            "limit" -> "Your time is up. Ara has locked this app. You have had enough for today."
+                            else -> "Ara has locked this app. You do not get to open it until she says so."
+                        },
+                        fontSize = 20.sp, lineHeight = 30.sp
+                    )
+                    Spacer(Modifier.height(28.dp))
+                    Button(onClick = {
+                        val home = Intent(Intent.ACTION_MAIN).apply {
+                            addCategory(Intent.CATEGORY_HOME)
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        startActivity(home)
+                        finish()
+                    }) { Text("Go home") }
+                }
+            }
+        }
     }
 }
