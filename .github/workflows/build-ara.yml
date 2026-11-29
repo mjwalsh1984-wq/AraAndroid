@@ -12,11 +12,14 @@ jobs:
         run: |
           unzip -o "AraAndroid_starter(1).zip" -d .
           mkdir -p app/src/main/java/com/lola/ara
+          mkdir -p app/src/main/res/xml
           mkdir -p app/src/main/assets/developer_workspace
-          cp MainActivity.kt AndroidManifest.xml build.gradle.kts settings.gradle.kts gradle.properties README.md app/src/main/assets/developer_workspace/
+          cp MainActivity.kt AndroidManifest.xml device_admin.xml accessibility_service_config.xml build.gradle.kts settings.gradle.kts gradle.properties README.md app/src/main/assets/developer_workspace/
           cp "AraAndroid_starter(1).zip" app/src/main/assets/developer_workspace/
           cp MainActivity.kt app/src/main/java/com/lola/ara/MainActivity.kt
           cp AndroidManifest.xml app/src/main/AndroidManifest.xml
+          cp device_admin.xml app/src/main/res/xml/device_admin.xml
+          cp accessibility_service_config.xml app/src/main/res/xml/accessibility_service_config.xml
           sed -i '/dependencies {/a\    implementation("io.coil-kt:coil-compose:2.7.0")' app/build.gradle.kts
           echo '--- app gradle ---'
           cat app/build.gradle.kts
