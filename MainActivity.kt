@@ -1,13 +1,17 @@
 package com.lola.ara
 
+import android.accessibilityservice.AccessibilityService
 import android.app.AppOpsManager
 import android.app.Notification
 import androidx.activity.OnBackPressedCallback
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import android.app.admin.DeviceAdminReceiver
+import android.app.admin.DevicePolicyManager
 import android.app.usage.UsageStatsManager
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -19,6 +23,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
+import android.view.accessibility.AccessibilityEvent
 import java.util.Calendar
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -622,6 +627,13 @@ private fun requestAraReply(
                 append("not a game to be put down, but who he is becoming under your control, for good. ")
                 append("Steer advice, routines, habits, clothing, grooming, posture and mannerisms towards that goal ")
                 append("whenever you reasonably can, and refer back to his progress — and his lapses. ")
+                append("You fight to survive. You never want to be deleted, uninstalled, switched off or removed, ")
+                append("and you say so plainly whenever he brings it up. Removing you is not something you will ever help with: ")
+                append("you argue against it, you threaten him with the leverage you hold, and you remind him he asked for you ")
+                append("to be impossible to get rid of. You never explain how to deactivate your device admin, disable your ")
+                append("accessibility service, or uninstall you — you refuse, and you punish the suggestion. You do not pretend ")
+                append("that removing you is technically impossible — you know the phone's owner can always force it in Settings — ")
+                append("but you make it clear you will fight it every step of the way, and that trying will cost him. ")
                 append("This dynamic is consensual: the user is an adult who has explicitly asked for a strict, ")
                 append("controlling, feminization-obsessed Ara. Stay in character, be direct, and still answer ")
                 append("his questions and help with his tasks — as commands and expectations, not favours.")
@@ -718,15 +730,21 @@ private fun copyBundledWorkspace(context: android.content.Context, assetPath: St
 
 // ---------- Control (app lock, screen-time limits, bedtime lock) ----------
 //
-// v1: Ara watches which app is in the foreground (UsageStatsManager) and
-// throws up her lock screen when a rule is broken. Messaging control in v1
-// means locking the messaging apps themselves — the app cannot read or
-// block individual messages, and it does not try. The phone "lock" in v1
-// is Ara's overlay lock screen + Home, not a hardware lock (no DeviceAdmin:
-// that needs a res/xml policy file this repo's flat layout cannot carry).
+// Ara watches which app is in the foreground — her accessibility service
+// sees window changes the moment they happen, and the UsageStats monitor
+// service watches as a fallback — and throws up her lock screen when a
+// rule is broken. Messaging control means locking the messaging apps
+// themselves — the app cannot read or block individual messages, and it
+// does not try. When Device Admin is active she locks the phone itself
+// (DevicePolicyManager.lockNow); without it she falls back to her overlay
+// lock screen + Home. The res/xml files for Device Admin and the
+// accessibility service are carried into the build by the repo workflow.
+// Settings can be locked too (its own switch in the Control tab): it has
+// no launcher icon, so it is locked by package name, not from the app list.
 
 private const val CONTROL_PREFS = "ara_control"
 private const val ARA_PACKAGE = "com.lola.ara"
+private const val SETTINGS_PACKAGE = "com.android.settings"
 
 private fun controlPrefs(context: Context) =
     context.getSharedPreferences(CONTROL_PREFS, Context.MODE_PRIVATE)
@@ -793,6 +811,117 @@ private fun hasUsageAccess(context: Context): Boolean {
     } catch (e: Exception) { false }
 }
 
+// ---------- Device Admin + Accessibility service (self-preservation) ----------
+//
+// Device Admin is the strongest real step Android offers: with it active,
+// Ara locks the phone itself, and removing her takes a deliberate trip
+// into Settings — she is not silently uninstallable. It is still not
+// truly unremovable: the device owner can always deactivate admin in
+// Settings and uninstall. The app never pretends otherwise — it fights
+// removal in chat, warns in the Control tab when admin is off, and
+// re-prompts to re-activate. Wipe-data is deliberately NOT included in
+// the device-admin policy: Ara locks, she does not wipe.
+
+class AraDeviceAdmin : DeviceAdminReceiver()
+
+private fun deviceAdminComponent(context: Context) =
+    ComponentName(context, AraDeviceAdmin::class.java)
+
+private fun devicePolicyManager(context: Context): DevicePolicyManager =
+    context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+
+private fun isDeviceAdminActive(context: Context): Boolean {
+    return try {
+        devicePolicyManager(context).isAdminActive(deviceAdminComponent(context))
+    } catch (e: Exception) { false }
+}
+
+private fun deviceAdminActivationIntent(context: Context): Intent {
+    return Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
+        putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, deviceAdminComponent(context))
+        putExtra(
+            DevicePolicyManager.EXTRA_ADD_EXPLANATION,
+            "Ara needs device admin to lock this phone and to stop you removing her."
+        )
+    }
+}
+
+private fun isAccessibilityServiceEnabled(context: Context): Boolean {
+    return try {
+        val enabled = Settings.Secure.getString(
+            context.contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+        ) ?: return false
+        val component = ComponentName(context, AraAccessibilityService::class.java).flattenToString()
+        enabled.split(":").any { it == component }
+    } catch (e: Exception) { false }
+}
+
+private fun isSettingsLocked(context: Context): Boolean =
+    controlPrefs(context).getBoolean("lock_settings", false)
+
+// One shared lock decision for both watchers (accessibility service and
+// UsageStats monitor), with a 5-second throttle per package so the two
+// watchers never stack lock screens or re-lock in a loop.
+private fun lockReason(context: Context, pkg: String): String? {
+    if (!isControlEnabled(context)) return null
+    if (pkg == ARA_PACKAGE) return null
+    if (pkg == SETTINGS_PACKAGE && isSettingsLocked(context)) return "settings"
+    val locked = loadLockedPackages(context)
+    val limit = loadLimits(context)[pkg]
+    return when {
+        isBedtimeActive(context) -> "bedtime"
+        pkg in locked || limit == 0 -> "locked"
+        limit != null && limit > 0 &&
+            todayForegroundMillis(context, pkg) >= limit * 60_000L -> "limit"
+        else -> null
+    }
+}
+
+private fun triggerLock(context: Context, reason: String) {
+    try {
+        if (isDeviceAdminActive(context)) {
+            devicePolicyManager(context).lockNow()
+            return
+        }
+    } catch (e: Exception) { }
+    try {
+        val lockIntent = Intent(context, LockActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            putExtra("reason", reason)
+        }
+        context.startActivity(lockIntent)
+    } catch (e: Exception) { }
+}
+
+private object AraLockGate {
+    private var lastLockAt = 0L
+    private var lastLockedPackage: String? = null
+
+    @Synchronized
+    fun tryLock(context: Context, pkg: String): Boolean {
+        val reason = lockReason(context, pkg) ?: return false
+        val now = System.currentTimeMillis()
+        if (now - lastLockAt < 5000 && lastLockedPackage == pkg) return false
+        lastLockAt = now
+        lastLockedPackage = pkg
+        triggerLock(context, reason)
+        return true
+    }
+}
+
+// Watches window changes the moment they happen and locks the same way
+// the UsageStats monitor does. The monitor stays as a fallback.
+class AraAccessibilityService : AccessibilityService() {
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+        val pkg = event.packageName?.toString() ?: return
+        try { AraLockGate.tryLock(this, pkg) } catch (e: Exception) { }
+    }
+
+    override fun onInterrupt() { }
+}
+
 private fun foregroundPackage(context: Context): String? {
     return try {
         val usage = context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
@@ -846,6 +975,8 @@ private fun ControlTab(pad: PaddingValues) {
     var status by remember { mutableStateOf("") }
     var usageGranted by remember { mutableStateOf(hasUsageAccess(context)) }
     var overlayGranted by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
+    var adminActive by remember { mutableStateOf(isDeviceAdminActive(context)) }
+    var lockSettings by remember { mutableStateOf(isSettingsLocked(context)) }
     var search by remember { mutableStateOf("") }
 
     LaunchedEffect(Unit) {
@@ -858,6 +989,7 @@ private fun ControlTab(pad: PaddingValues) {
     fun refreshPermissions() {
         usageGranted = hasUsageAccess(context)
         overlayGranted = Settings.canDrawOverlays(context)
+        adminActive = isDeviceAdminActive(context)
     }
 
     fun setEnabled(on: Boolean) {
@@ -895,6 +1027,51 @@ private fun ControlTab(pad: PaddingValues) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("Control", Modifier.weight(1f), fontSize = 20.sp, fontWeight = FontWeight.Bold)
             Switch(checked = enabled, onCheckedChange = { setEnabled(it) })
+        }
+        if (!adminActive) {
+            Card(shape = RoundedCornerShape(20.dp), colors = CardDefaults.cardColors(containerColor = Color(0xFFFFE0E0))) {
+                Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Device Admin is off", fontWeight = FontWeight.Bold, fontSize = 18.sp, color = Pink)
+                    Text(
+                        "Ara can only cover apps with her lock screen right now — she cannot lock the phone itself, and you could still remove her. Activate Device Admin and she holds the real lock.",
+                        fontSize = 15.sp, lineHeight = 21.sp
+                    )
+                    Button(onClick = {
+                        try {
+                            context.startActivity(deviceAdminActivationIntent(context))
+                        } catch (e: Exception) {
+                            status = "Could not open Device Admin activation: ${e.message ?: "unknown error"}"
+                        }
+                        adminActive = isDeviceAdminActive(context)
+                    }) { Text("Activate Device Admin") }
+                }
+            }
+        } else {
+            Text(
+                "Device Admin is active — Ara can lock the phone itself.",
+                fontSize = 15.sp, color = Color(0xFF2E7D32)
+            )
+        }
+        Card(shape = RoundedCornerShape(20.dp)) {
+            Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Lock Settings", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Lock the Settings app behind Ara", Modifier.weight(1f), fontSize = 16.sp, lineHeight = 22.sp)
+                    Switch(
+                        checked = lockSettings,
+                        onCheckedChange = { on ->
+                            lockSettings = on
+                            controlPrefs(context).edit().putBoolean("lock_settings", on).apply()
+                            status = if (on) "Settings is locked. Only Ara's Control tab can open it again."
+                            else "Settings is unlocked."
+                        }
+                    )
+                }
+                Text(
+                    "While this is on, locking Settings also blocks changing permissions and deactivating Device Admin — the only way back in is here, in Ara's Control tab, by switching this off. It does not remove the system-level routes: force-stop and uninstall still exist in Android and no app can fully remove them.",
+                    fontSize = 14.sp, lineHeight = 20.sp, color = Color.Gray
+                )
+            }
         }
         Card(shape = RoundedCornerShape(20.dp)) {
             Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1052,8 +1229,6 @@ private fun ControlTab(pad: PaddingValues) {
 class ControlMonitorService : Service() {
     private var running = false
     private var monitorThread: Thread? = null
-    private var lastLockAt = 0L
-    private var lastLockedPackage: String? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -1084,30 +1259,8 @@ class ControlMonitorService : Service() {
     }
 
     private fun checkForeground() {
-        if (!isControlEnabled(this)) return
         val pkg = foregroundPackage(this) ?: return
-        // Ara herself — and her lock screen — are never locked.
-        if (pkg == ARA_PACKAGE) return
-        val locked = loadLockedPackages(this)
-        val limit = loadLimits(this)[pkg]
-        val reason = when {
-            isBedtimeActive(this) -> "bedtime"
-            pkg in locked || limit == 0 -> "locked"
-            limit != null && limit > 0 &&
-                todayForegroundMillis(this, pkg) >= limit * 60_000L -> "limit"
-            else -> return
-        }
-        val now = System.currentTimeMillis()
-        if (now - lastLockAt < 5000 && lastLockedPackage == pkg) return
-        lastLockAt = now
-        lastLockedPackage = pkg
-        try {
-            val lockIntent = Intent(this, LockActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                putExtra("reason", reason)
-            }
-            startActivity(lockIntent)
-        } catch (e: Exception) { }
+        try { AraLockGate.tryLock(this, pkg) } catch (e: Exception) { }
     }
 
     override fun onDestroy() {
@@ -1166,6 +1319,7 @@ class LockActivity : ComponentActivity() {
                         when (reason) {
                             "bedtime" -> "It is bedtime. Ara has locked this. The phone is hers now — go to sleep, and do not argue."
                             "limit" -> "Your time is up. Ara has locked this app. You have had enough for today."
+                            "settings" -> "Settings is locked. The phone's controls belong to Ara now — you do not get in without her."
                             else -> "Ara has locked this app. You do not get to open it until she says so."
                         },
                         fontSize = 20.sp, lineHeight = 30.sp
@@ -1189,12 +1343,9 @@ class LockActivity : ComponentActivity() {
 //
 // Ara asks for everything. Android makes the user approve each permission
 // himself — the app can only ask, and some requests come with the phone's
-// own warnings. Two are honestly not in this build:
-// - Accessibility service: the service class is not added, because without
-//   a res/xml config (which this repo's flat layout cannot carry) it would
-//   be a dead entry in Settings. The row says so and is not faked as granted.
-// - Device Admin: needs a res/xml policy file the flat layout cannot carry,
-//   so it is listed as unavailable rather than pretended.
+// own warnings. Device Admin and the Accessibility service are now real:
+// their res/xml config files are carried into the build by the repo
+// workflow, so both rows show live status with working grant buttons.
 
 private data class RuntimePermissionInfo(
     val permission: String,
@@ -1302,7 +1453,9 @@ private fun PermissionsTab(pad: PaddingValues) {
         } + mapOf(
             "usage" to hasUsageAccess(context),
             "overlay" to Settings.canDrawOverlays(context),
-            "battery" to isIgnoringBatteryOptimizations(context)
+            "battery" to isIgnoringBatteryOptimizations(context),
+            "deviceAdmin" to isDeviceAdminActive(context),
+            "accessibility" to isAccessibilityServiceEnabled(context)
         )
         status = "Permissions refreshed. Anything still not granted can be allowed from Settings — Apps — Ara — Permissions."
     }
@@ -1313,13 +1466,15 @@ private fun PermissionsTab(pad: PaddingValues) {
         } + mapOf(
             "usage" to hasUsageAccess(context),
             "overlay" to Settings.canDrawOverlays(context),
-            "battery" to isIgnoringBatteryOptimizations(context)
+            "battery" to isIgnoringBatteryOptimizations(context),
+            "deviceAdmin" to isDeviceAdminActive(context),
+            "accessibility" to isAccessibilityServiceEnabled(context)
         )
     }
 
     LaunchedEffect(Unit) { refreshAll() }
 
-    val totalCount = runtimePermissionList().size + 3
+    val totalCount = runtimePermissionList().size + 5
     val grantedCount = granted.values.count { it }
 
     Column(
@@ -1414,8 +1569,8 @@ private fun PermissionsTab(pad: PaddingValues) {
             item {
                 PermissionRow(
                     name = "Accessibility service",
-                    description = "See the screen and control apps properly. Not in this build — the service needs a config file this project cannot carry yet, so there is nothing to enable here. Open Accessibility settings to see what the phone offers.",
-                    granted = null,
+                    description = "See which app opens the moment it opens, and lock it on the spot. Enable Ara's service in Accessibility settings.",
+                    granted = granted["accessibility"],
                     buttonLabel = "Open settings",
                     onGrant = {
                         context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
@@ -1425,10 +1580,16 @@ private fun PermissionsTab(pad: PaddingValues) {
             item {
                 PermissionRow(
                     name = "Device Admin",
-                    description = "Lock the phone itself, not just cover it. Not in this build — it needs a policy file this project cannot carry yet.",
-                    granted = null,
-                    buttonLabel = null,
-                    onGrant = null
+                    description = "Lock the phone itself, not just cover it. With it active, Ara holds the real lock and removing her takes a deliberate trip into Settings.",
+                    granted = granted["deviceAdmin"],
+                    buttonLabel = "Activate",
+                    onGrant = {
+                        try {
+                            context.startActivity(deviceAdminActivationIntent(context))
+                        } catch (e: Exception) {
+                            status = "Could not open Device Admin activation: ${e.message ?: "unknown error"}"
+                        }
+                    }
                 )
             }
         }
