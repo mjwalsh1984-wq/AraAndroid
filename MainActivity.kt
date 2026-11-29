@@ -14,6 +14,7 @@ import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -860,12 +861,51 @@ private fun isAccessibilityServiceEnabled(context: Context): Boolean {
 private fun isSettingsLocked(context: Context): Boolean =
     controlPrefs(context).getBoolean("lock_settings", false)
 
+private const val SYSTEM_UI_PACKAGE = "com.android.systemui"
+
+// The default launcher (home screen) package, resolved once per process.
+// Locking the launcher is what made the phone unusable: the moment the
+// phone is unlocked, the launcher comes to the foreground and a lock
+// reason for it re-locks the phone before the user can reach Ara.
+@Volatile
+private var cachedLauncherPackage: String? = null
+
+private fun launcherPackage(context: Context): String? {
+    cachedLauncherPackage?.let { return it }
+    val resolved = try {
+        val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        @Suppress("DEPRECATION")
+        context.packageManager.resolveActivity(homeIntent, 0)?.activityInfo?.packageName
+    } catch (e: Exception) { null }
+    if (resolved != null) cachedLauncherPackage = resolved
+    return resolved
+}
+
+// Packages that must never be locked, whatever Control says. Ara herself,
+// the home screen / launcher, and the system UI that draws the keyguard
+// and status bar (locking either of those strands the user on a phone
+// that re-locks itself the instant it is unlocked). "android" is the
+// system process behind the resolver activity when no default launcher
+// is set.
+private fun isLockExemptPackage(context: Context, pkg: String): Boolean {
+    if (pkg == ARA_PACKAGE) return true
+    if (pkg == SYSTEM_UI_PACKAGE) return true
+    if (pkg == "android") return true
+    val launcher = launcherPackage(context)
+    return launcher != null && pkg == launcher
+}
+
 // One shared lock decision for both watchers (accessibility service and
 // UsageStats monitor), with a 5-second throttle per package so the two
 // watchers never stack lock screens or re-lock in a loop.
 private fun lockReason(context: Context, pkg: String): String? {
     if (!isControlEnabled(context)) return null
-    if (pkg == ARA_PACKAGE) return null
+    // The home screen, the system UI and Ara herself are never locked:
+    // locking the launcher or the keyguard the moment the phone is
+    // unlocked re-locks the phone before the user can reach Ara to switch
+    // Control off, and makes the phone unusable. This exemption applies
+    // to bedtime too — bedtime locks apps, never the way back to Ara.
+    if (isLockExemptPackage(context, pkg)) return null
     if (pkg == SETTINGS_PACKAGE && isSettingsLocked(context)) return "settings"
     val locked = loadLockedPackages(context)
     val limit = loadLimits(context)[pkg]
@@ -898,21 +938,71 @@ private object AraLockGate {
     private var lastLockAt = 0L
     private var lastLockedPackage: String? = null
 
+    // Timestamp (ms) of the last screen-on / unlock event. No lock fires
+    // within UNLOCK_GRACE_MS of it, so unlocking the phone can never
+    // instantly re-lock it. Updated by UnlockGraceReceiver, which both
+    // watchers register at runtime. The existing 5-second per-package
+    // throttle below is kept as well.
+    @Volatile
+    var lastUnlockAt = 0L
+    private const val UNLOCK_GRACE_MS = 10_000L
+
     @Synchronized
     fun tryLock(context: Context, pkg: String): Boolean {
-        val reason = lockReason(context, pkg) ?: return false
         val now = System.currentTimeMillis()
+        if (now - lastUnlockAt < UNLOCK_GRACE_MS) return false
+        val reason = lockReason(context, pkg) ?: return false
         if (now - lastLockAt < 5000 && lastLockedPackage == pkg) return false
         lastLockAt = now
         lastLockedPackage = pkg
         triggerLock(context, reason)
         return true
     }
+
+    fun noteUnlock() {
+        lastUnlockAt = System.currentTimeMillis()
+    }
+}
+
+// Records every screen-on / unlock so AraLockGate can give the user a
+// 10-second grace period after unlocking before any lock may fire.
+// ACTION_SCREEN_ON and ACTION_USER_PRESENT cannot be received from the
+// manifest, so this is registered at runtime by both watchers (the
+// UsageStats monitor service and the accessibility service). No manifest
+// change is needed for it.
+class UnlockGraceReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context?, intent: Intent?) {
+        when (intent?.action) {
+            Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> AraLockGate.noteUnlock()
+        }
+    }
+}
+
+private fun registerUnlockGraceReceiver(context: Context): BroadcastReceiver {
+    val receiver = UnlockGraceReceiver()
+    val filter = IntentFilter().apply {
+        addAction(Intent.ACTION_SCREEN_ON)
+        addAction(Intent.ACTION_USER_PRESENT)
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+    } else {
+        @Suppress("DEPRECATION")
+        context.registerReceiver(receiver, filter)
+    }
+    return receiver
 }
 
 // Watches window changes the moment they happen and locks the same way
 // the UsageStats monitor does. The monitor stays as a fallback.
 class AraAccessibilityService : AccessibilityService() {
+    private var graceReceiver: BroadcastReceiver? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        try { graceReceiver = registerUnlockGraceReceiver(this) } catch (e: Exception) { }
+    }
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
         val pkg = event.packageName?.toString() ?: return
@@ -920,6 +1010,12 @@ class AraAccessibilityService : AccessibilityService() {
     }
 
     override fun onInterrupt() { }
+
+    override fun onDestroy() {
+        try { graceReceiver?.let { unregisterReceiver(it) } } catch (e: Exception) { }
+        graceReceiver = null
+        super.onDestroy()
+    }
 }
 
 private fun foregroundPackage(context: Context): String? {
@@ -1229,6 +1325,7 @@ private fun ControlTab(pad: PaddingValues) {
 class ControlMonitorService : Service() {
     private var running = false
     private var monitorThread: Thread? = null
+    private var graceReceiver: BroadcastReceiver? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -1243,6 +1340,7 @@ class ControlMonitorService : Service() {
             .setSmallIcon(android.R.drawable.ic_lock_lock)
             .build()
         startForeground(1, notification)
+        try { graceReceiver = registerUnlockGraceReceiver(this) } catch (e: Exception) { }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -1266,6 +1364,8 @@ class ControlMonitorService : Service() {
     override fun onDestroy() {
         running = false
         monitorThread?.interrupt()
+        try { graceReceiver?.let { unregisterReceiver(it) } } catch (e: Exception) { }
+        graceReceiver = null
         super.onDestroy()
     }
 
