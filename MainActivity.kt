@@ -2,6 +2,7 @@ package com.lola.ara
 
 import android.app.AppOpsManager
 import android.app.Notification
+import androidx.activity.OnBackPressedCallback
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
@@ -1134,7 +1135,12 @@ class LockActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // Back does nothing here.
-        onBackPressedDispatcher.addCallback(this) { }
+        onBackPressedDispatcher.addCallback(
+            this,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() { }
+            }
+        )
         val reason = intent.getStringExtra("reason") ?: "locked"
         setContent {
             MaterialTheme(
