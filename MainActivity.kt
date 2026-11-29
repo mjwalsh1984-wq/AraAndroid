@@ -632,7 +632,8 @@ private fun requestAraReply(
                     .getJSONObject("message").getString("content").trim()
                     .ifBlank { "I got an empty reply from the AI service — please try again." }
             } else {
-                "Sorry, the AI service returned HTTP $code. Check your API key, model and base URL in the Settings tab, then try again."
+                val detail = responseText.take(300).ifBlank { "no details returned" }
+                "Sorry, the AI service returned HTTP $code: $detail Check your API key, model and base URL in the Settings tab, then try again."
             }
         } catch (e: Exception) {
             "Sorry, I couldn't reach the AI service (${e.message ?: "network error"}). Check your connection and the Settings tab, then try again."
