@@ -3,6 +3,11 @@ package com.lola.ara
 import android.accessibilityservice.AccessibilityService
 import android.app.AppOpsManager
 import android.app.Notification
+import android.graphics.SurfaceTexture
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
 import androidx.activity.OnBackPressedCallback
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -20,10 +25,17 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.provider.CallLog
 import android.provider.Settings
+import android.provider.Telephony
+import android.service.notification.NotificationListenerService
+import android.service.notification.StatusBarNotification
+import android.view.Surface
+import android.view.TextureView
 import android.view.accessibility.AccessibilityEvent
 import java.util.Calendar
 import androidx.activity.ComponentActivity
@@ -31,7 +43,10 @@ import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -47,6 +62,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import kotlinx.coroutines.delay
 import coil.compose.AsyncImage
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import org.json.JSONArray
@@ -138,7 +155,7 @@ fun AraApp() {
                 .edit().putBoolean("paused", paused).apply()
         }
     }
-    val tabs = listOf("Chat", "Memory", "Autonomy", "Developer", "Settings", "Control", "Permissions")
+    val tabs = listOf("Chat", "Memory", "Autonomy", "Developer", "Settings", "Control", "Permissions", "Live")
     val imagePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia()
     ) { uri -> selectedImage = uri }
@@ -159,7 +176,8 @@ fun AraApp() {
                                     3 -> Icons.Default.Code
                                     4 -> Icons.Default.Settings
                                     5 -> Icons.Default.Lock
-                                    else -> Icons.Default.Shield
+                                    6 -> Icons.Default.Shield
+                                    else -> Icons.Default.Videocam
                                 }, contentDescription = name)
                             },
                             label = { Text(name, fontSize = 12.sp) }
@@ -393,6 +411,7 @@ fun AraApp() {
                 }
                 5 -> ControlTab(pad)
                 6 -> PermissionsTab(pad)
+                7 -> LiveTab(pad)
                 else -> Column(
                     Modifier.padding(pad).fillMaxSize().padding(20.dp),
                     verticalArrangement = Arrangement.spacedBy(18.dp)
@@ -1691,6 +1710,516 @@ private fun PermissionsTab(pad: PaddingValues) {
                         }
                     }
                 )
+            }
+        }
+    }
+}
+
+// ---------- Live tab (live camera + live activity feed) ----------
+//
+// A live feed of everything on the phone, in one place: the camera
+// preview on top, and below it a rolling feed of foreground-app
+// changes, notifications, recent texts and recent calls. Everything
+// here is on-device only — the feed is kept in memory, is never
+// persisted, and nothing is uploaded or sent anywhere. The camera
+// opens only while the Live tab is open and stops the moment you
+// leave it. The notification listener only works once it is enabled
+// in Settings → Notifications → Notification access; the tab shows
+// its status and opens that screen for you.
+
+private data class LiveEvent(val atMillis: Long, val kind: String, val text: String)
+
+// The notification listener cannot talk to the tab directly, so it
+// posts events through this tiny in-memory bus. The only listener is
+// the Live tab while it is open; nothing is stored.
+private object AraLiveFeed {
+    private val listeners = mutableListOf<(LiveEvent) -> Unit>()
+
+    @Synchronized
+    fun addListener(listener: (LiveEvent) -> Unit) { listeners += listener }
+
+    @Synchronized
+    fun removeListener(listener: (LiveEvent) -> Unit) { listeners -= listener }
+
+    @Synchronized
+    fun post(kind: String, text: String) {
+        val event = LiveEvent(System.currentTimeMillis(), kind, text)
+        listeners.toList().forEach { listener ->
+            try { listener(event) } catch (e: Exception) { }
+        }
+    }
+}
+
+private fun formatLiveTime(millis: Long): String {
+    val cal = Calendar.getInstance().apply { timeInMillis = millis }
+    return "%02d:%02d".format(cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE))
+}
+
+private fun isNotificationListenerEnabled(context: Context): Boolean {
+    return try {
+        val enabled = Settings.Secure.getString(
+            context.contentResolver, "enabled_notification_listeners"
+        ) ?: return false
+        val component = ComponentName(context, AraNotificationListener::class.java).flattenToString()
+        enabled.split(":").any { it == component }
+    } catch (e: Exception) { false }
+}
+
+// NotificationListenerService needs no XML config file — only the
+// manifest entry (BIND_NOTIFICATION_LISTENER_SERVICE permission +
+// intent filter, exported so the system can bind to it). The user
+// still has to switch it on in Settings → Notifications →
+// Notification access; Android will not let an app enable it
+// for itself.
+class AraNotificationListener : NotificationListenerService() {
+    override fun onNotificationPosted(sbn: StatusBarNotification?) {
+        val posted = sbn ?: return
+        if (posted.packageName == ARA_PACKAGE) return
+        try {
+            val extras = posted.notification.extras
+            val title = extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
+            val text = extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()
+            val label = appLabel(this, posted.packageName)
+            val detail = listOf(title, text).filter { it.isNotBlank() }.joinToString(" — ")
+            AraLiveFeed.post("Notification", if (detail.isBlank()) label else "$label — $detail")
+        } catch (e: Exception) { }
+    }
+
+    override fun onNotificationRemoved(sbn: StatusBarNotification?) { }
+}
+
+private fun appLabel(context: Context, pkg: String): String {
+    return try {
+        context.packageManager.getApplicationLabel(
+            context.packageManager.getApplicationInfo(pkg, 0)
+        ).toString()
+    } catch (e: Exception) { pkg }
+}
+
+// Latest texts. Returns (id, address, body), newest first.
+private fun latestSms(context: Context, limit: Int): List<Triple<Long, String, String>> {
+    val out = mutableListOf<Triple<Long, String, String>>()
+    try {
+        context.contentResolver.query(
+            Telephony.Sms.Inbox.CONTENT_URI,
+            arrayOf(Telephony.Sms._ID, Telephony.Sms.ADDRESS, Telephony.Sms.BODY),
+            null, null, "${Telephony.Sms.DATE} DESC"
+        )?.use { cursor ->
+            while (cursor.moveToNext() && out.size < limit) {
+                out += Triple(
+                    cursor.getLong(0),
+                    cursor.getString(1) ?: "Unknown",
+                    cursor.getString(2) ?: ""
+                )
+            }
+        }
+    } catch (e: Exception) { }
+    return out
+}
+
+// Latest calls. Returns (dateMillis, number, type label), newest first.
+private fun latestCalls(context: Context, limit: Int): List<Triple<Long, String, String>> {
+    val out = mutableListOf<Triple<Long, String, String>>()
+    try {
+        context.contentResolver.query(
+            CallLog.Calls.CONTENT_URI,
+            arrayOf(CallLog.Calls.DATE, CallLog.Calls.NUMBER, CallLog.Calls.TYPE),
+            null, null, "${CallLog.Calls.DATE} DESC"
+        )?.use { cursor ->
+            while (cursor.moveToNext() && out.size < limit) {
+                val type = when (cursor.getInt(2)) {
+                    CallLog.Calls.INCOMING_TYPE -> "Incoming call"
+                    CallLog.Calls.OUTGOING_TYPE -> "Outgoing call"
+                    CallLog.Calls.MISSED_TYPE -> "Missed call"
+                    CallLog.Calls.VOICEMAIL_TYPE -> "Voicemail"
+                    CallLog.Calls.REJECTED_TYPE -> "Rejected call"
+                    else -> "Call"
+                }
+                out += Triple(cursor.getLong(0), cursor.getString(1) ?: "Unknown", type)
+            }
+        }
+    } catch (e: Exception) { }
+    return out
+}
+
+// Camera2 preview, framework only — no CameraX dependency. Opens only
+// while the Live tab is open; the tab stops it when you leave.
+private class LiveCameraController(private val context: Context) {
+    private val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val thread = HandlerThread("ara-live-camera").apply { start() }
+    private val handler = Handler(thread.looper)
+    private var device: CameraDevice? = null
+    private var session: CameraCaptureSession? = null
+    private var surfaceTexture: SurfaceTexture? = null
+    var facing = CameraCharacteristics.LENS_FACING_FRONT
+    var running = false
+        private set
+    var onStatus: ((String) -> Unit)? = null
+
+    private fun report(text: String) {
+        mainHandler.post { onStatus?.invoke(text) }
+    }
+
+    private fun cameraId(): String? {
+        return try {
+            manager.cameraIdList.firstOrNull { id ->
+                manager.getCameraCharacteristics(id)
+                    .get(CameraCharacteristics.LENS_FACING) == facing
+            } ?: manager.cameraIdList.firstOrNull()
+        } catch (e: Exception) { null }
+    }
+
+    fun setSurface(texture: SurfaceTexture?) {
+        surfaceTexture = texture
+        if (texture == null) {
+            closeCamera()
+            return
+        }
+        if (running) openCamera()
+    }
+
+    fun start() {
+        running = true
+        openCamera()
+    }
+
+    fun stop() {
+        running = false
+        closeCamera()
+    }
+
+    fun switchCamera() {
+        facing = if (facing == CameraCharacteristics.LENS_FACING_FRONT)
+            CameraCharacteristics.LENS_FACING_BACK else CameraCharacteristics.LENS_FACING_FRONT
+        if (running) {
+            closeCamera()
+            openCamera()
+        }
+        report(
+            if (facing == CameraCharacteristics.LENS_FACING_FRONT) "Front camera selected."
+            else "Back camera selected."
+        )
+    }
+
+    private fun openCamera() {
+        if (surfaceTexture == null) return
+        if (device != null) return
+        if (context.checkSelfPermission(android.Manifest.permission.CAMERA)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            report("Camera permission is not granted. Grant it in the Permissions tab.")
+            return
+        }
+        val id = cameraId() ?: run {
+            report("No camera found on this phone.")
+            return
+        }
+        try {
+            manager.openCamera(id, object : CameraDevice.StateCallback() {
+                override fun onOpened(camera: CameraDevice) {
+                    device = camera
+                    startSession()
+                }
+
+                override fun onDisconnected(camera: CameraDevice) { closeCamera() }
+
+                override fun onError(camera: CameraDevice, error: Int) {
+                    report("Camera error ($error).")
+                    closeCamera()
+                }
+            }, handler)
+        } catch (e: Exception) {
+            report("Could not open the camera: ${e.message ?: "unknown error"}")
+        }
+    }
+
+    private fun startSession() {
+        val camera = device ?: return
+        val texture = surfaceTexture ?: return
+        try {
+            texture.setDefaultBufferSize(1280, 720)
+            val surface = Surface(texture)
+            val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+                .apply { addTarget(surface) }.build()
+            camera.createCaptureSession(
+                listOf(surface),
+                object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(created: CameraCaptureSession) {
+                        session = created
+                        try {
+                            created.setRepeatingRequest(request, null, handler)
+                        } catch (e: Exception) {
+                            report("Preview failed: ${e.message ?: "unknown error"}")
+                            return
+                        }
+                        report(
+                            "Live — ${if (facing == CameraCharacteristics.LENS_FACING_FRONT) "front" else "back"} camera."
+                        )
+                    }
+
+                    override fun onConfigureFailed(created: CameraCaptureSession) {
+                        report("Camera preview failed to start.")
+                    }
+                },
+                handler
+            )
+        } catch (e: Exception) {
+            report("Preview failed: ${e.message ?: "unknown error"}")
+        }
+    }
+
+    private fun closeCamera() {
+        try { session?.close() } catch (e: Exception) { }
+        session = null
+        try { device?.close() } catch (e: Exception) { }
+        device = null
+    }
+
+    fun release() {
+        stop()
+        thread.quitSafely()
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun LiveTab(pad: PaddingValues) {
+    val context = LocalContext.current
+    var cameraGranted by remember {
+        mutableStateOf(isRuntimePermissionGranted(context, android.Manifest.permission.CAMERA))
+    }
+    var cameraOn by remember { mutableStateOf(false) }
+    var cameraStatus by remember { mutableStateOf("Camera is off.") }
+    var facingLabel by remember { mutableStateOf("Front") }
+    var listenerEnabled by remember { mutableStateOf(isNotificationListenerEnabled(context)) }
+    var usageGranted by remember { mutableStateOf(hasUsageAccess(context)) }
+    var events by remember { mutableStateOf(emptyList<LiveEvent>()) }
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    val controller = remember {
+        LiveCameraController(context).apply { onStatus = { cameraStatus = it } }
+    }
+    val seenSmsIds = remember { mutableSetOf<Long>() }
+    val seenCallKeys = remember { mutableSetOf<String>() }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        cameraGranted = granted
+        cameraStatus = if (granted) "Camera granted. Tap Start camera to go live."
+        else "Camera permission denied. Grant it from App settings."
+    }
+
+    fun addEvent(event: LiveEvent) {
+        events = (listOf(event) + events).take(50)
+    }
+
+    // Notification events arrive from the listener service on its own
+    // thread; the tab only listens while it is open. Leaving the tab
+    // also stops the camera and releases its background thread.
+    DisposableEffect(Unit) {
+        val listener: (LiveEvent) -> Unit = { event ->
+            mainHandler.post { addEvent(event) }
+        }
+        AraLiveFeed.addListener(listener)
+        onDispose {
+            AraLiveFeed.removeListener(listener)
+            controller.release()
+        }
+    }
+
+    // Seed the feed with the latest texts and calls, then poll every
+    // ~2 seconds for foreground-app changes and anything new.
+    LaunchedEffect(Unit) {
+        val smsSeed = if (isRuntimePermissionGranted(context, android.Manifest.permission.READ_SMS))
+            latestSms(context, 5) else emptyList()
+        val callSeed = if (isRuntimePermissionGranted(context, android.Manifest.permission.READ_CALL_LOG))
+            latestCalls(context, 5) else emptyList()
+        seenSmsIds += smsSeed.map { it.first }
+        seenCallKeys += callSeed.map { "${it.first}|${it.second}" }
+        val seeded = (
+            smsSeed.map { LiveEvent(System.currentTimeMillis(), "SMS", "${it.second}: ${it.third}") } +
+                callSeed.map { LiveEvent(it.first, "Call", "${it.third} — ${it.second}") }
+            ).sortedByDescending { it.atMillis }
+        if (seeded.isNotEmpty()) events = (seeded + events).take(50)
+
+        var lastForeground: String? = null
+        while (true) {
+            delay(2000)
+            usageGranted = hasUsageAccess(context)
+            listenerEnabled = isNotificationListenerEnabled(context)
+            if (usageGranted) {
+                val current = foregroundPackage(context)
+                if (current != null && current != lastForeground) {
+                    lastForeground = current
+                    if (current != ARA_PACKAGE) {
+                        addEvent(
+                            LiveEvent(
+                                System.currentTimeMillis(),
+                                "App",
+                                "Opened ${appLabel(context, current)}"
+                            )
+                        )
+                    }
+                }
+            }
+            if (isRuntimePermissionGranted(context, android.Manifest.permission.READ_SMS)) {
+                latestSms(context, 5).forEach { (id, address, body) ->
+                    if (seenSmsIds.add(id)) {
+                        addEvent(LiveEvent(System.currentTimeMillis(), "SMS", "$address: $body"))
+                    }
+                }
+            }
+            if (isRuntimePermissionGranted(context, android.Manifest.permission.READ_CALL_LOG)) {
+                latestCalls(context, 5).forEach { (date, number, type) ->
+                    if (seenCallKeys.add("$date|$number")) {
+                        addEvent(LiveEvent(date, "Call", "$type — $number"))
+                    }
+                }
+            }
+        }
+    }
+
+    Column(
+        Modifier.padding(pad).fillMaxSize().padding(20.dp)
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        Text("Live", fontSize = 28.sp, fontWeight = FontWeight.Bold, color = Pink)
+        Text(
+            "Everything on this phone, live, in one place. The camera and the feed below are on-device only — nothing is recorded, uploaded or sent anywhere, and the feed is kept only while this tab is open.",
+            fontSize = 16.sp, lineHeight = 23.sp
+        )
+        Card(shape = RoundedCornerShape(20.dp)) {
+            Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Camera — $facingLabel", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                Box(
+                    Modifier.fillMaxWidth().height(240.dp)
+                        .background(Color.Black, RoundedCornerShape(12.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (cameraGranted) {
+                        AndroidView(
+                            factory = { ctx ->
+                                TextureView(ctx).apply {
+                                    surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                        override fun onSurfaceTextureAvailable(
+                                            surface: SurfaceTexture, w: Int, h: Int
+                                        ) {
+                                            controller.setSurface(surface)
+                                        }
+
+                                        override fun onSurfaceTextureSizeChanged(
+                                            surface: SurfaceTexture, w: Int, h: Int
+                                        ) { }
+
+                                        override fun onSurfaceTextureDestroyed(
+                                            surface: SurfaceTexture
+                                        ): Boolean {
+                                            controller.setSurface(null)
+                                            return true
+                                        }
+
+                                        override fun onSurfaceTextureUpdated(surface: SurfaceTexture) { }
+                                    }
+                                }
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        Text("Camera permission not granted.", color = Color.White, fontSize = 15.sp)
+                    }
+                    if (!cameraOn) {
+                        Text("Camera is off.", color = Color.White, fontSize = 15.sp)
+                    }
+                }
+                Text(cameraStatus, fontSize = 15.sp, color = Color.DarkGray)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (cameraGranted) {
+                        Button(onClick = {
+                            if (cameraOn) {
+                                controller.stop()
+                                cameraOn = false
+                                cameraStatus = "Camera is off."
+                            } else {
+                                controller.start()
+                                cameraOn = true
+                            }
+                        }) { Text(if (cameraOn) "Stop camera" else "Start camera") }
+                        OutlinedButton(onClick = {
+                            controller.switchCamera()
+                            facingLabel = if (facingLabel == "Front") "Back" else "Front"
+                        }) { Text("Switch to ${if (facingLabel == "Front") "back" else "front"}") }
+                    } else {
+                        Button(onClick = {
+                            cameraPermissionLauncher.launch(android.Manifest.permission.CAMERA)
+                        }) { Text("Grant camera") }
+                        OutlinedButton(onClick = {
+                            context.startActivity(
+                                Intent(
+                                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                    Uri.parse("package:${context.packageName}")
+                                )
+                            )
+                        }) { Text("App settings") }
+                    }
+                }
+            }
+        }
+        Card(shape = RoundedCornerShape(20.dp)) {
+            Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("What Ara can see", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "Notification access — ${if (listenerEnabled) "on" else "off"}",
+                        Modifier.weight(1f), fontSize = 16.sp
+                    )
+                    OutlinedButton(onClick = {
+                        context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                    }) { Text(if (listenerEnabled) "Open" else "Enable") }
+                }
+                Text(
+                    "Notifications only appear in the feed once Notification access is switched on for Ara in Settings — Notifications — Notification access. Without Usage Access, app openings do not appear either.",
+                    fontSize = 14.sp, lineHeight = 20.sp, color = Color.Gray
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "Usage Access — ${if (usageGranted) "granted" else "not granted"}",
+                        Modifier.weight(1f), fontSize = 16.sp
+                    )
+                    OutlinedButton(onClick = {
+                        context.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+                    }) { Text("Open") }
+                }
+            }
+        }
+        Text("Live feed", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        if (events.isEmpty()) {
+            Text(
+                "Nothing yet. Open an app, or wait for a message or notification, and it will appear here.",
+                fontSize = 16.sp, color = Color.Gray
+            )
+        } else {
+            Column(
+                Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                events.forEach { event ->
+                    Card(shape = RoundedCornerShape(16.dp)) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                event.kind,
+                                fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Pink,
+                                modifier = Modifier.width(104.dp)
+                            )
+                            Text(event.text, Modifier.weight(1f), fontSize = 15.sp, lineHeight = 21.sp)
+                            Text(formatLiveTime(event.atMillis), fontSize = 13.sp, color = Color.Gray)
+                        }
+                    }
+                }
             }
         }
     }
